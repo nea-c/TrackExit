@@ -25,13 +25,17 @@ bool findCable(IMMDeviceEnumerator* devices, IMMDevice** endpoint) {
     ComPtr<IPropertyStore> store;
     if (FAILED(list->Item(i, &device))
         || FAILED(device->OpenPropertyStore(STGM_READ, &store))) continue;
-    PROPVARIANT value{};
-    String name;
-    if (SUCCEEDED(store->GetValue(PKEY_Device_FriendlyName, &value)) && value.vt == VT_LPWSTR)
-      name = value.pwszVal;
-    PropVariantClear(&value);
-    if (name.endsWithIgnoreCase("(VB-Audio Virtual Cable)")
-        && !name.containsIgnoreCase("16ch")) {
+    auto matches = [&](const PROPERTYKEY& key, const wchar_t* expected) {
+      PROPVARIANT value{};
+      const bool match = SUCCEEDED(store->GetValue(key, &value))
+        && value.vt == VT_LPWSTR && value.pwszVal
+        && _wcsicmp(value.pwszVal, expected) == 0;
+      PropVariantClear(&value);
+      return match;
+    };
+    // Windows can rename the endpoint without changing its driver description.
+    if (matches(PKEY_Device_DeviceDesc, L"CABLE Input")
+        && matches(PKEY_DeviceInterface_FriendlyName, L"VB-Audio Virtual Cable")) {
       *endpoint = device.Detach();
       return true;
     }
