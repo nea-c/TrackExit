@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(TrackExit VERSION 3.0.0 LANGUAGES C CXX)
+project(TrackExit VERSION 3.1.0 LANGUAGES C CXX)
 include(FetchContent)
 FetchContent_Declare(JUCE URL https://codeload.github.com/juce-framework/JUCE/zip/refs/tags/8.0.6)
 FetchContent_MakeAvailable(JUCE)
