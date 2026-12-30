@@ -13,14 +13,13 @@ jobs:
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
       - name: Build
         run: cmake --build build --config Release --target TrackExit_VST3 --parallel 3
-      - name: Package
-        run: |
-          $bundle = 'build/TrackExit_artefacts/Release/VST3/VB-CABLE Bridge.vst3'
-          if (!(Test-Path "$bundle/Contents/x86_64-win/VB-CABLE Bridge.vst3")) {
-            throw "Missing VST3 binary"
-          }
-          Compress-Archive $bundle VB-CABLE-Bridge-Windows-x64.zip
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$env:GITHUB_REF_NAME" VB-CABLE-Bridge-Windows-x64.zip --verify-tag --title "$env:GITHUB_REF_NAME" --notes-file .github/release.md
+        run: |
+          $binary = 'build/TrackExit_artefacts/Release/VST3/VB-CABLE Bridge.vst3/Contents/x86_64-win/VB-CABLE Bridge.vst3'
+          if (!(Test-Path -LiteralPath $binary -PathType Leaf)) {
+            throw "Missing VST3 binary"
+          }
+          Copy-Item -LiteralPath $binary -Destination VB-CABLE-Bridge.vst3
+          gh release create "$env:GITHUB_REF_NAME" VB-CABLE-Bridge.vst3 --verify-tag --title "$env:GITHUB_REF_NAME" --notes-file .github/release.md

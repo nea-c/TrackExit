@@ -18,8 +18,9 @@ TrackExit は **VB-CABLE Bridge** に名称を変更しました。Windows x64 �
 
 ## 2. VB-CABLE Bridge を導入する
 
-1. Cubase を終了し、このページの Assets から **VB-CABLE-Bridge-Windows-x64.zip** をダウンロードして展開します。
-2. 展開した `VB-CABLE Bridge.vst3` フォルダーを丸ごと `C:\Program Files\Common Files\VST3\` にコピーします。旧版の `TrackExit.vst3` がある場合は、重複を避けるため VST3 フォルダーの外へ移動してください。
-3. Cubase を起動し、Stereo Out など配信したいチャンネルのインサートに VB-CABLE Bridge を挿します。CABLE Input に自動接続します。
+1. Cubase を終了し、このページの Assets から **VB-CABLE-Bridge.vst3** をダウンロードします。
+2. 旧版の `TrackExit.vst3` や ZIP 版の `VB-CABLE Bridge.vst3` フォルダーがある場合は、重複を避けるため VST3 フォルダーの外へ移動します。
+3. ダウンロードした `VB-CABLE-Bridge.vst3` ファイルをそのまま `C:\Program Files\Common Files\VST3\` にコピーします。
+4. Cubase を起動し、Stereo Out など配信したいチャンネルのインサートに VB-CABLE Bridge を挿します。CABLE Input に自動接続します。
 
 OBS で受け取る場合は「音声入力キャプチャ」で **CABLE Output (VB-Audio Virtual Cable)** を選びます。Cubase 側で音を聴いている場合は、二重再生を防ぐため OBS の音声モニタリングをオフにします。
