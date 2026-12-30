@@ -38,22 +38,37 @@ bool findCable(IMMDeviceEnumerator* devices, IMMDevice** endpoint) {
   }
   return false;
 }
+constexpr float muteDb = -90.f;
+
+String levelText(float db) {
+  if (db <= muteDb) return String::fromUTF8("-\xe2\x88\x9e dB");
+  return (db > 0.f ? "+" : "") + String(db, 1) + " dB";
+}
+
+AudioParameterFloat* makeLevel(String id, int version, String name, float initial) {
+  auto attributes = AudioParameterFloatAttributes()
+    .withStringFromValueFunction([](float db, int) { return levelText(db); })
+    .withValueFromStringFunction([](String value) {
+      return value.contains(String::fromUTF8("\xe2\x88\x9e")) ? muteDb : value.getFloatValue();
+    });
+  return new AudioParameterFloat(ParameterID(id, version), name,
+    NormalisableRange<float>(muteDb, 6.f, 0.1f, 3.f), initial, attributes);
+}
+
 struct Frame { float left, right; };
 class ExitProcessor final : public AudioProcessor {
 public:
   ExitProcessor() : AudioProcessor(BusesProperties()
     .withInput("In", AudioChannelSet::stereo(), true)
     .withOutput("Out", AudioChannelSet::stereo(), true)) {
-    addParameter(volume = new AudioParameterFloat(ParameterID("volume", 1), "CABLE Volume",
-      NormalisableRange<float>(0.f, 100.f, 0.1f), 100.f));
+    addParameter(volume = makeLevel("cableVolume", 3, "CABLE Volume", -12.f));
     addParameter(bypass = new AudioParameterBool(ParameterID("bypass", 1), "Bypass", false));
-    addParameter(cubaseVolume = new AudioParameterFloat(ParameterID("cubaseVolume", 2), "Cubase Volume",
-      NormalisableRange<float>(0.f, 100.f, 0.1f), 100.f));
-    addParameter(sync = new AudioParameterBool(ParameterID("sync", 2), "Sync to CABLE", true));
+    addParameter(dawVolume = makeLevel("dawVolume", 3, "DAW Volume", 0.f));
+    addParameter(sync = new AudioParameterBool(ParameterID("sync", 3), "Sync to CABLE", false));
   }
   ~ExitProcessor() override { releaseResources(); }
   AudioParameterFloat* volume;
-  AudioParameterFloat* cubaseVolume;
+  AudioParameterFloat* dawVolume;
   AudioParameterBool* sync;
   AudioProcessorParameter* getBypassParameter() const override { return bypass; }
   bool isBusesLayoutSupported(const BusesLayout& layout) const override {
@@ -65,10 +80,10 @@ public:
     releaseResources();
     readIndex = writeIndex = 0;
     cableGain.reset(rate, 0.01);
-    cubaseGain.reset(rate, 0.01);
-    cableGain.setCurrentAndTargetValue(volume->get() / 100.f);
-    cubaseGain.setCurrentAndTargetValue(sync->get() ? cableGain.getCurrentValue()
-                                                   : cubaseVolume->get() / 100.f);
+    dawGain.reset(rate, 0.01);
+    cableGain.setCurrentAndTargetValue(Decibels::decibelsToGain(volume->get(), muteDb));
+    dawGain.setCurrentAndTargetValue(sync->get() ? cableGain.getCurrentValue()
+                                                   : Decibels::decibelsToGain(dawVolume->get(), muteDb));
     running = true;
     worker = std::thread([this, rate] {
       Apartment apartment;
@@ -136,44 +151,52 @@ public:
     unsigned samples = unsigned(buffer.getNumSamples());
     unsigned length = connected && !isNonRealtime()
       ? jmin(samples, capacity - (write - readIndex.load())) : 0;
-    const float cableTarget = volume->get() / 100.f;
+    const float cableTarget = Decibels::decibelsToGain(volume->get(), muteDb);
     cableGain.setTargetValue(cableTarget);
-    cubaseGain.setTargetValue(sync->get() ? cableTarget : cubaseVolume->get() / 100.f);
-    float peaks[2]{};
+    dawGain.setTargetValue(sync->get() ? cableTarget : Decibels::decibelsToGain(dawVolume->get(), muteDb));
+    float peaks[4]{};
     for (unsigned i = 0; i < samples; ++i) {
       const float send = cableGain.getNextValue();
-      const float monitor = cubaseGain.getNextValue();
+      const float monitor = dawGain.getNextValue();
       Frame frame{left[i] * send, right[i] * send};
+      peaks[0] = jmax(peaks[0], std::abs(left[i]));
+      peaks[1] = jmax(peaks[1], std::abs(right[i]));
       left[i] *= monitor;
       if (right != left) right[i] *= monitor;
       if (i < length) queue[(write + i) % capacity] = frame;
-      peaks[0] = jmax(peaks[0], std::abs(frame.left));
-      peaks[1] = jmax(peaks[1], std::abs(frame.right));
+      peaks[2] = jmax(peaks[2], std::abs(frame.left));
+      peaks[3] = jmax(peaks[3], std::abs(frame.right));
     }
     writeIndex = write + length;
-    for (int channel = 0; channel < 2; ++channel) {
+    for (int channel = 0; channel < 4; ++channel) {
       float previous = meters[channel].load();
       while (previous < peaks[channel]
           && !meters[channel].compare_exchange_weak(previous, peaks[channel])) {}
     }
   }
   void processBlockBypassed(AudioBuffer<float>&, MidiBuffer&) override {}
-  std::atomic<float> meters[2]{{0.f}, {0.f}};
+  std::atomic<float> meters[4]{{0.f}, {0.f}, {0.f}, {0.f}};
   void getStateInformation(MemoryBlock& data) override {
     MemoryOutputStream stream(data, false);
-    stream.writeString(String());
+    stream.writeString("dB");
     stream.writeBool(bypass->get());
     stream.writeFloat(volume->get());
-    stream.writeFloat(cubaseVolume->get());
+    stream.writeFloat(dawVolume->get());
     stream.writeBool(sync->get());
   }
   void setStateInformation(const void* data, int bytes) override {
     MemoryInputStream stream(data, size_t(bytes), false);
-    stream.readString(); // Skip the legacy device ID.
+    if (stream.readString() != "dB" || stream.getNumBytesRemaining() < 10) {
+      *bypass = false;
+      *volume = -12.f;
+      *dawVolume = 0.f;
+      *sync = false;
+      return;
+    }
     *bypass = stream.readBool();
-    *volume = stream.getNumBytesRemaining() >= 4 ? stream.readFloat() : 100.f;
-    *cubaseVolume = stream.getNumBytesRemaining() >= 4 ? stream.readFloat() : volume->get();
-    *sync = stream.isExhausted() || stream.readBool();
+    *volume = stream.readFloat();
+    *dawVolume = stream.readFloat();
+    *sync = stream.readBool();
   }
   bool hasEditor() const override { return true; }
   AudioProcessorEditor* createEditor() override;
@@ -188,7 +211,7 @@ public:
   void changeProgramName(int, const String&) override {}
   std::atomic<bool> connected{false};
 private:
-  SmoothedValue<float> cableGain, cubaseGain;
+  SmoothedValue<float> cableGain, dawGain;
   AudioParameterBool* bypass;
 
   std::atomic<unsigned> readIndex{0}, writeIndex{0};
@@ -198,78 +221,119 @@ private:
   std::thread worker;
 };
 
+
+class ConsoleSkin final : public LookAndFeel_V4 {
+public:
+  void drawLinearSlider(Graphics& g, int x, int y, int width, int height,
+                        float pos, float, float, Slider::SliderStyle, Slider& slider) override {
+    const int centre = x + width / 2;
+    g.setColour(Colour(0xff0b0d0e));
+    g.fillRect(centre - 4, y, 8, height);
+    g.setColour(Colour(0xff62676a));
+    g.fillRect(centre + 4, y, 1, height);
+    const int top = roundToInt(pos) - 16;
+    g.setColour(Colour(0xff111315));
+    g.fillRect(centre - 19, top - 1, 38, 36);
+    ColourGradient metal(Colour(0xffe3e6e8), 0.f, float(top),
+                         Colour(0xff777e84), 0.f, float(top + 32), false);
+    metal.addColour(0.46, Colour(0xff959ca1));
+    metal.addColour(0.54, Colour(0xffdedfe0));
+    g.setGradientFill(metal);
+    g.fillRect(centre - 17, top, 34, 32);
+    g.setColour(Colour(0xff17191b));
+    g.fillRect(centre - 17, top + 14, 34, 5);
+    g.setColour(slider.findColour(Slider::trackColourId));
+    g.fillRect(centre - 17, top + 15, 34, 2);
+  }
+};
+
 class Panel final : public AudioProcessorEditor, private Timer {
 public:
   Panel(ExitProcessor& processor) : AudioProcessorEditor(processor), owner(processor) {
-    setSize(380, 212);
-    auto setup = [this](Slider& slider, int y, Colour colour) {
-      addAndMakeVisible(slider);
-      slider.setBounds(83, y, 283, 32);
-      slider.setTextValueSuffix(" %");
-      slider.setNumDecimalPlacesToDisplay(1);
-      slider.setColour(Slider::trackColourId, colour);
-      slider.setColour(Slider::thumbColourId, Colours::white);
-      slider.setColour(Slider::textBoxOutlineColourId, Colours::transparentBlack);
+    setSize(336, 462);
+    auto setup = [this](Slider& fader, int x, Colour tint) {
+      addAndMakeVisible(fader);
+      fader.setLookAndFeel(&skin);
+      fader.setSliderStyle(Slider::LinearVertical);
+      fader.setTextBoxStyle(Slider::NoTextBox, true, 0, 0);
+      fader.setBounds(x, 48, 48, 314);
+      fader.setColour(Slider::trackColourId, tint);
     };
-    setup(cable, 14, Colour(0xff75bfea));
-    setup(cubase, 132, Colour(0xff52d5a6));
+    setup(cable, 30, Colour(0xff6eceff));
+    setup(daw, 258, Colour(0xff75e0b3));
     cableAttachment = std::make_unique<SliderParameterAttachment>(*owner.volume, cable);
-    cubaseAttachment = std::make_unique<SliderParameterAttachment>(*owner.cubaseVolume, cubase);
+    dawAttachment = std::make_unique<SliderParameterAttachment>(*owner.dawVolume, daw);
     addAndMakeVisible(link);
-    link.setBounds(88, 170, 240, 28);
+    link.setBounds(100, 413, 150, 32);
     linkAttachment = std::make_unique<ButtonParameterAttachment>(*owner.sync, link);
     updateLink();
     startTimerHz(30);
   }
   void updateLink() {
     bool linked = owner.sync->get();
-    cubase.setEnabled(!linked);
+    daw.setEnabled(!linked);
     if (linked)
-      cubase.setValue(owner.volume->get(), dontSendNotification);
+      daw.setValue(owner.volume->get(), dontSendNotification);
     else if (wasLinked)
-      cubase.setValue(owner.cubaseVolume->get(), dontSendNotification);
+      daw.setValue(owner.dawVolume->get(), dontSendNotification);
     wasLinked = linked;
   }
   void timerCallback() override {
     updateLink();
-    for (int channel = 0; channel < 2; ++channel)
-      levels[channel] = jmax(owner.meters[channel].exchange(0.f), levels[channel] * 0.90f);
-    repaint(0, 48, getWidth(), 84);
+    for (int i = 0; i < 4; ++i)
+      levels[i] = jmax(owner.meters[i].exchange(0.f), levels[i] * 0.90f);
+    repaint();
   }
   void paint(Graphics& g) override {
-    g.fillAll(Colour(0xff25292f));
-    g.setColour(Colours::white);
+    g.fillAll(Colour(0xff292d30));
+    g.setColour(Colour(0xff181b1d));
+    g.fillRect(0, 405, getWidth(), 57);
+    g.fillRect(104, 48, 128, 314);
     g.setFont(15.f);
-    g.drawText("CABLE", 16, 14, 67, 32, Justification::centredLeft);
-    g.drawText("Cubase", 16, 132, 67, 32, Justification::centredLeft);
-    auto position = [](float db) { return 38 + roundToInt((db + 60.f) * 5.3f); };
-    g.setFont(12.f);
-    for (int db : {-60, -48, -36, -24, -12, -6, 0}) {
-      g.setColour(Colour(0xffb6bec8));
-      g.drawText(String(db), position(float(db)) - 14, 94, 28, 22, Justification::centred);
-    }
-    for (int channel = 0; channel < 2; ++channel) {
-      int y = 56 + 20 * channel;
+    for (int side = 0; side < 2; ++side) {
+      int x = side ? 282 : 54;
+      g.setColour(side ? Colour(0xff75e0b3) : Colour(0xff6eceff));
+      g.drawText(side ? "DAW" : "CABLE", x - 50, 13, 100, 28, Justification::centred);
+      g.drawText(levelText(float(side ? daw.getValue() : cable.getValue())),
+                 x - 50, 366, 100, 30, Justification::centred);
       g.setColour(Colours::white);
-      g.drawText(channel ? "R" : "L", 16, y, 20, 15, Justification::centredLeft);
-      g.setColour(Colour(0xff101318));
-      g.fillRect(38, y, 318, 15);
-      float peak = Decibels::gainToDecibels(levels[channel], -60.f);
-      for (int db = -60; db < peak && db < 0; ++db) {
-        g.setColour(db >= -1 ? Colour(0xffff675c) : db >= -6 ? Colour(0xffffc660)
-                                                         : Colour(0xff52d5a6));
-        g.fillRect(position(float(db)), y, 4, 15);
+      g.drawText(side ? "OUT" : "IN", side ? 189 : 105, 13, 42, 28, Justification::centred);
+    }
+    g.setFont(12.f);
+    for (int db : {6, 0, -6, -12, -18, -24, -36, -48, -60}) {
+      int y = 48 + roundToInt(cable.getPositionOfValue(db));
+      g.setColour(db == 0 ? Colours::white : Colour(0xffb7bdc1));
+      g.drawText(db == 6 ? "+6" : String(db), 150, y - 8, 36, 16, Justification::centred);
+      g.fillRect(76, y, 19, 1);
+      g.fillRect(241, y, 19, 1);
+    }
+    for (int i = 0; i < 4; ++i) {
+      int x = 111 + (i / 2) * 84 + (i % 2) * 16;
+      float peak = Decibels::gainToDecibels(levels[i], muteDb);
+      g.setColour(Colour(0xff080b0c));
+      g.fillRect(x, 58, 14, 294);
+      for (int y = 58; y < 352; y += 4) {
+        float db = float(cable.proportionOfLengthToValue(
+          jlimit(0., 1., (352. - y) / 294.)));
+        if (db > peak || peak <= muteDb) continue;
+        g.setColour(db > 0 ? Colour(0xffff6259) : db >= -6 ? Colour(0xffffc457)
+                                                           : Colour(0xff50d591));
+        g.fillRect(x, y, 14, 3);
       }
+      g.setColour(Colour(0xffcbd1d4));
+      g.drawText(i % 2 ? "R" : "L", x, 366, 14, 30, Justification::centred);
     }
   }
 private:
   ExitProcessor& owner;
-  float levels[2]{};
-  Slider cable, cubase;
+  ConsoleSkin skin;
+  float levels[4]{};
+  Slider cable, daw;
   ToggleButton link{"Sync to CABLE"};
   bool wasLinked = false;
-  std::unique_ptr<SliderParameterAttachment> cableAttachment, cubaseAttachment;
+  std::unique_ptr<SliderParameterAttachment> cableAttachment, dawAttachment;
   std::unique_ptr<ButtonParameterAttachment> linkAttachment;
 };
+
 AudioProcessorEditor* ExitProcessor::createEditor() { return new Panel(*this); }
 AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new ExitProcessor(); }
