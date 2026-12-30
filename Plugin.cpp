@@ -65,7 +65,7 @@ public:
   ExitProcessor() : AudioProcessor(BusesProperties()
     .withInput("In", AudioChannelSet::stereo(), true)
     .withOutput("Out", AudioChannelSet::stereo(), true)) {
-    addParameter(volume = makeLevel("cableVolume", 3, "CABLE Volume", -12.f));
+    addParameter(volume = makeLevel("cableVolume", 3, "CABLE Volume", 0.f));
     addParameter(bypass = new AudioParameterBool(ParameterID("bypass", 1), "Bypass", false));
     addParameter(dawVolume = makeLevel("dawVolume", 3, "DAW Volume", 0.f));
     addParameter(sync = new AudioParameterBool(ParameterID("sync", 3), "Sync to CABLE", false));
@@ -158,7 +158,7 @@ public:
     const float cableTarget = Decibels::decibelsToGain(volume->get(), muteDb);
     cableGain.setTargetValue(cableTarget);
     dawGain.setTargetValue(sync->get() ? cableTarget : Decibels::decibelsToGain(dawVolume->get(), muteDb));
-    float peaks[4]{};
+    float peaks[6]{};
     for (unsigned i = 0; i < samples; ++i) {
       const float send = cableGain.getNextValue();
       const float monitor = dawGain.getNextValue();
@@ -167,19 +167,21 @@ public:
       peaks[1] = jmax(peaks[1], std::abs(right[i]));
       left[i] *= monitor;
       if (right != left) right[i] *= monitor;
+      peaks[4] = jmax(peaks[4], std::abs(left[i]));
+      peaks[5] = jmax(peaks[5], std::abs(right[i]));
       if (i < length) queue[(write + i) % capacity] = frame;
       peaks[2] = jmax(peaks[2], std::abs(frame.left));
       peaks[3] = jmax(peaks[3], std::abs(frame.right));
     }
     writeIndex = write + length;
-    for (int channel = 0; channel < 4; ++channel) {
+    for (int channel = 0; channel < 6; ++channel) {
       float previous = meters[channel].load();
       while (previous < peaks[channel]
           && !meters[channel].compare_exchange_weak(previous, peaks[channel])) {}
     }
   }
   void processBlockBypassed(AudioBuffer<float>&, MidiBuffer&) override {}
-  std::atomic<float> meters[4]{{0.f}, {0.f}, {0.f}, {0.f}};
+  std::atomic<float> meters[6]{};
   void getStateInformation(MemoryBlock& data) override {
     MemoryOutputStream stream(data, false);
     stream.writeString("dB");
@@ -192,7 +194,7 @@ public:
     MemoryInputStream stream(data, size_t(bytes), false);
     if (stream.readString() != "dB" || stream.getNumBytesRemaining() < 10) {
       *bypass = false;
-      *volume = -12.f;
+      *volume = 0.f;
       *dawVolume = 0.f;
       *sync = false;
       return;
@@ -254,21 +256,25 @@ public:
 class Panel final : public AudioProcessorEditor, private Timer {
 public:
   Panel(ExitProcessor& processor) : AudioProcessorEditor(processor), owner(processor) {
-    setSize(336, 462);
+    for (auto& meter : owner.meters) meter.store(0.f);
+    setSize(424, 462);
     auto setup = [this](Slider& fader, int x, Colour tint) {
       addAndMakeVisible(fader);
       fader.setLookAndFeel(&skin);
       fader.setSliderStyle(Slider::LinearVertical);
-      fader.setTextBoxStyle(Slider::NoTextBox, true, 0, 0);
-      fader.setBounds(x, 48, 48, 314);
+      fader.setTextBoxStyle(Slider::TextBoxBelow, false, 84, 26);
+      fader.setColour(Slider::textBoxBackgroundColourId, Colour(0xff111416));
+      fader.setColour(Slider::textBoxOutlineColourId, Colour(0xff50575c));
+      fader.setColour(Slider::textBoxTextColourId, tint);
+      fader.setBounds(x - 42, 48, 84, 344);
       fader.setColour(Slider::trackColourId, tint);
     };
-    setup(cable, 30, Colour(0xff6eceff));
-    setup(daw, 258, Colour(0xff75e0b3));
+    setup(cable, 132, Colour(0xff6eceff));
+    setup(daw, 302, Colour(0xff75e0b3));
     cableAttachment = std::make_unique<SliderParameterAttachment>(*owner.volume, cable);
     dawAttachment = std::make_unique<SliderParameterAttachment>(*owner.dawVolume, daw);
     addAndMakeVisible(link);
-    link.setBounds(100, 413, 150, 32);
+    link.setBounds(143, 413, 150, 32);
     linkAttachment = std::make_unique<ButtonParameterAttachment>(*owner.sync, link);
     updateLink();
     startTimerHz(30);
@@ -284,7 +290,7 @@ public:
   }
   void timerCallback() override {
     updateLink();
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 6; ++i)
       levels[i] = jmax(owner.meters[i].exchange(0.f), levels[i] * 0.90f);
     repaint();
   }
@@ -292,27 +298,34 @@ public:
     g.fillAll(Colour(0xff292d30));
     g.setColour(Colour(0xff181b1d));
     g.fillRect(0, 405, getWidth(), 57);
-    g.fillRect(104, 48, 128, 314);
+    constexpr int centres[] = {36, 200, 370};
     g.setFont(15.f);
-    for (int side = 0; side < 2; ++side) {
-      int x = side ? 282 : 54;
-      g.setColour(side ? Colour(0xff75e0b3) : Colour(0xff6eceff));
-      g.drawText(side ? "DAW" : "CABLE", x - 50, 13, 100, 28, Justification::centred);
-      g.drawText(levelText(float(side ? daw.getValue() : cable.getValue())),
-                 x - 50, 366, 100, 30, Justification::centred);
+    for (int i = 0; i < 3; ++i) {
+      g.setColour(Colour(0xff181b1d));
+      g.fillRect(centres[i] - 20, 48, 40, 314);
       g.setColour(Colours::white);
-      g.drawText(side ? "OUT" : "IN", side ? 189 : 105, 13, 42, 28, Justification::centred);
+      g.drawText(i == 0 ? "IN" : "OUT", centres[i] - 24, 13, 48, 28, Justification::centred);
     }
+    for (int x : {82, 252}) {
+      g.setColour(Colour(0xff141619));
+      g.fillRect(x, 0, 2, 405);
+    }
+    g.setColour(Colour(0xff6eceff));
+    g.drawText("CABLE", 90, 13, 84, 28, Justification::centred);
+    g.setColour(Colour(0xff75e0b3));
+    g.drawText("DAW", 260, 13, 84, 28, Justification::centred);
     g.setFont(12.f);
     for (int db : {6, 0, -6, -12, -18, -24, -36, -48, -60}) {
-      int y = 48 + roundToInt(cable.getPositionOfValue(db));
+      int y = cable.getY() + roundToInt(cable.getPositionOfValue(db));
       g.setColour(db == 0 ? Colours::white : Colour(0xffb7bdc1));
-      g.drawText(db == 6 ? "+6" : String(db), 150, y - 8, 36, 16, Justification::centred);
-      g.fillRect(76, y, 19, 1);
-      g.fillRect(241, y, 19, 1);
+      g.drawText(db == 6 ? "+6" : String(db), 56, y - 8, 26, 16, Justification::centred);
+      for (int x : {132, 302}) {
+        g.fillRect(x - 33, y, 11, 1);
+        g.fillRect(x + 22, y, 11, 1);
+      }
     }
-    for (int i = 0; i < 4; ++i) {
-      int x = 111 + (i / 2) * 84 + (i % 2) * 16;
+    for (int i = 0; i < 6; ++i) {
+      int x = centres[i / 2] - 15 + (i % 2) * 16;
       float peak = Decibels::gainToDecibels(levels[i], muteDb);
       g.setColour(Colour(0xff080b0c));
       g.fillRect(x, 58, 14, 294);
@@ -331,7 +344,7 @@ public:
 private:
   ExitProcessor& owner;
   ConsoleSkin skin;
-  float levels[4]{};
+  float levels[6]{};
   Slider cable, daw;
   ToggleButton link{"Sync to CABLE"};
   bool wasLinked = false;
