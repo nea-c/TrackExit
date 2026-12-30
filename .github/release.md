@@ -1,4 +1,4 @@
-Windows x64 用の VST3 プラグインです。TrackExit は Cubase に元の音を返しながら、VB-CABLE の再生デバイス「CABLE Input」に音を送ります。Volume は送信する音量だけを調整します。左右のメーターには調整後のレベルが表示されます。
+Windows x64 用の VST3 プラグインです。TrackExit は Cubase に音量調整後の音を返しながら、VB-CABLE の再生デバイス「CABLE Input」に音を送ります。Volume は Cubase の出力と VB-CABLE への送信音量の両方に効きます。左右のメーターには調整後のレベルが表示されます。
 
 ## 1. VB-CABLE を導入する（初回のみ）
 

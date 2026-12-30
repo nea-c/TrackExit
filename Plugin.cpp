@@ -122,17 +122,20 @@ public:
   void processBlock(AudioBuffer<float>& buffer, MidiBuffer&) override {
     if (bypass->get()) return;
     if (!buffer.getNumChannels()) return;
-    auto left = buffer.getReadPointer(0);
-    auto right = buffer.getReadPointer(buffer.getNumChannels() - 1);
+    auto left = buffer.getWritePointer(0);
+    auto right = buffer.getWritePointer(buffer.getNumChannels() - 1);
     unsigned write = writeIndex.load();
+    unsigned samples = unsigned(buffer.getNumSamples());
     unsigned length = connected && !isNonRealtime()
-      ? jmin(unsigned(buffer.getNumSamples()), capacity - (write - readIndex.load())) : 0;
+      ? jmin(samples, capacity - (write - readIndex.load())) : 0;
     gain.setTargetValue(volume->get() / 100.f);
     float peaks[2]{};
-    for (unsigned i = 0; i < length; ++i) {
+    for (unsigned i = 0; i < samples; ++i) {
       float level = gain.getNextValue();
       Frame frame{left[i] * level, right[i] * level};
-      queue[(write + i) % capacity] = frame;
+      left[i] = frame.left;
+      if (right != left) right[i] = frame.right;
+      if (i < length) queue[(write + i) % capacity] = frame;
       peaks[0] = jmax(peaks[0], std::abs(frame.left));
       peaks[1] = jmax(peaks[1], std::abs(frame.right));
     }
@@ -142,7 +145,6 @@ public:
       while (previous < peaks[channel]
           && !meters[channel].compare_exchange_weak(previous, peaks[channel])) {}
     }
-    // The Cubase buffer passes through unchanged.
   }
   void processBlockBypassed(AudioBuffer<float>&, MidiBuffer&) override {}
   std::atomic<float> meters[2]{{0.f}, {0.f}};
@@ -233,6 +235,3 @@ private:
 };
 AudioProcessorEditor* ExitProcessor::createEditor() { return new Panel(*this); }
 AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new ExitProcessor(); }
-
-
-
