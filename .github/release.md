@@ -1,4 +1,10 @@
-Windows x64 用の VST3 プラグインです。VB-CABLE Bridge は Cubase に音量調整後の音を返しながら、VB-CABLE の再生デバイス「CABLE Input」に音を送ります。Volume は Cubase の出力と VB-CABLE への送信音量の両方に効きます。左右のメーターには調整後のレベルが表示されます。
+TrackExit は **VB-CABLE Bridge** に名称を変更しました。Windows x64 用 VST3 です。
+
+## r4.0 の音量設定
+
+- **CABLE** で VB-CABLE の「CABLE Input」に送る音量を調整します。左右のメーターは送信音量を反映します。
+- **Sync to CABLE** は初期設定でオンです。Cubase に戻る音量が CABLE に連動します。旧版のプロジェクトも保存済みの音量で同期して開きます。
+- チェックを外すと **Cubase** で手元の音量を独立して調整できます。再び同期したあとにチェックを外すと、前の個別設定に戻ります。両方の音量と同期状態はプロジェクトに保存されます。
 
 ## 1. VB-CABLE を導入する（初回のみ）
 
