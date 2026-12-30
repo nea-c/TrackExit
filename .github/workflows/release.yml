@@ -19,9 +19,11 @@ jobs:
           if (!(Test-Path "$bundle/Contents/x86_64-win/TrackExit.vst3")) {
             throw "Missing VST3 binary"
           }
+          ./package.ps1 $bundle TrackExit-Setup.exe
           Compress-Archive $bundle TrackExit-Windows-x64.zip
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$env:GITHUB_REF_NAME" TrackExit-Windows-x64.zip --verify-tag --title "$env:GITHUB_REF_NAME" --notes "Volume 0-100% (default 100%). Bypass preserves the original level. Windows x64 | Extract and copy the entire TrackExit.vst3 folder to C:\Program Files\Common Files\VST3."
+        run: gh release create "$env:GITHUB_REF_NAME" TrackExit-Windows-x64.zip TrackExit-Setup.exe --verify-tag --title "$env:GITHUB_REF_NAME" --notes "Install VB-CABLE separately from https://vb-audio.com/Cable/ and reboot. TrackExit automatically sends to CABLE Input and passes the original audio through to Cubase. Windows x64 | Extract and copy the entire TrackExit.vst3 folder to C:\Program Files\Common Files\VST3."
+
 

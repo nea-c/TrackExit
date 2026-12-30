@@ -15,27 +15,29 @@ struct Apartment {
   }
 };
 
-struct Device {
-  String id, name;
-};
-
-Device describe(IMMDevice* device) {
-  LPWSTR id = nullptr;
-  ComPtr<IPropertyStore> store;
-  PROPVARIANT value{};
-  Device info;
-  if (SUCCEEDED(device->GetId(&id))) {
-    info.id = id;
-    CoTaskMemFree(id);
+bool findCable(IMMDeviceEnumerator* devices, IMMDevice** endpoint) {
+  ComPtr<IMMDeviceCollection> list;
+  UINT count = 0;
+  if (FAILED(devices->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &list))
+      || FAILED(list->GetCount(&count))) return false;
+  for (UINT i = 0; i < count; ++i) {
+    ComPtr<IMMDevice> device;
+    ComPtr<IPropertyStore> store;
+    if (FAILED(list->Item(i, &device))
+        || FAILED(device->OpenPropertyStore(STGM_READ, &store))) continue;
+    PROPVARIANT value{};
+    String name;
+    if (SUCCEEDED(store->GetValue(PKEY_Device_FriendlyName, &value)) && value.vt == VT_LPWSTR)
+      name = value.pwszVal;
+    PropVariantClear(&value);
+    if (name.endsWithIgnoreCase("(VB-Audio Virtual Cable)")
+        && !name.containsIgnoreCase("16ch")) {
+      *endpoint = device.Detach();
+      return true;
+    }
   }
-  if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &store))
-      && SUCCEEDED(store->GetValue(PKEY_Device_FriendlyName, &value))
-      && value.vt == VT_LPWSTR)
-    info.name = value.pwszVal;
-  PropVariantClear(&value);
-  return info;
+  return false;
 }
-
 struct Frame { float left, right; };
 class ExitProcessor final : public AudioProcessor {
 public:
@@ -63,11 +65,9 @@ public:
     worker = std::thread([this, rate] {
       Apartment apartment;
       while (running) {
-        auto version = revision.load();
+        render((int)rate);
         connected = false;
-        render((int)rate, version);
-        connected = false;
-        for (int i = 0; running && version == revision && i < 50; ++i)
+        for (int i = 0; running && i < 50; ++i)
           Sleep(10);
       }
     });
@@ -76,20 +76,14 @@ public:
     running = false;
     if (worker.joinable()) worker.join();
   }
-  void render(int rate, unsigned version) {
+  void render(int rate) {
     ComPtr<IMMDeviceEnumerator> devices;
     ComPtr<IMMDevice> endpoint;
     ComPtr<IAudioClient> client;
     ComPtr<IAudioRenderClient> sink;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                 IID_PPV_ARGS(&devices)))) return;
-    auto id = selection();
-    auto resolve = [&](IMMDevice** target) {
-      return id.isEmpty() ? devices->GetDefaultAudioEndpoint(eRender, eMultimedia, target)
-                          : devices->GetDevice(id.toWideCharPointer(), target);
-    };
-    if (FAILED(resolve(&endpoint))) return;
-    auto active = describe(endpoint.Get()).id;
+    if (!findCable(devices.Get(), &endpoint)) return;
     if (FAILED(endpoint->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
                                   reinterpret_cast<void**>(client.GetAddressOf())))) return;
     WAVEFORMATEX format{WAVE_FORMAT_IEEE_FLOAT, 2, DWORD(rate), DWORD(rate * 8), 8, 32, 0};
@@ -102,13 +96,7 @@ public:
     readIndex = writeIndex.load();
     if (FAILED(client->Start())) return;
     connected = true;
-    int poll = 0;
-    while (running && version == revision) {
-      if (id.isEmpty() && ++poll >= 250) {
-        poll = 0;
-        ComPtr<IMMDevice> current;
-        if (FAILED(resolve(&current)) || describe(current.Get()).id != active) break;
-      }
+    while (running) {
       UINT32 pending = 0;
       if (FAILED(client->GetCurrentPadding(&pending))) break;
       unsigned read = readIndex.load();
@@ -133,41 +121,40 @@ public:
   }
   void processBlock(AudioBuffer<float>& buffer, MidiBuffer&) override {
     if (bypass->get()) return;
-    if (connected && buffer.getNumChannels() && !isNonRealtime()) {
-      auto left = buffer.getReadPointer(0);
-      auto right = buffer.getReadPointer(buffer.getNumChannels() - 1);
-      unsigned write = writeIndex.load();
-      unsigned length = jmin(unsigned(buffer.getNumSamples()), capacity - (write - readIndex.load()));
-      gain.setTargetValue(volume->get() / 100.f);
-      for (unsigned i = 0; i < length; ++i) {
-        float level = gain.getNextValue();
-        queue[(write + i) % capacity] = {left[i] * level, right[i] * level};
-      }
-      writeIndex = write + length;
+    if (!buffer.getNumChannels()) return;
+    auto left = buffer.getReadPointer(0);
+    auto right = buffer.getReadPointer(buffer.getNumChannels() - 1);
+    unsigned write = writeIndex.load();
+    unsigned length = connected && !isNonRealtime()
+      ? jmin(unsigned(buffer.getNumSamples()), capacity - (write - readIndex.load())) : 0;
+    gain.setTargetValue(volume->get() / 100.f);
+    float peaks[2]{};
+    for (unsigned i = 0; i < length; ++i) {
+      float level = gain.getNextValue();
+      Frame frame{left[i] * level, right[i] * level};
+      queue[(write + i) % capacity] = frame;
+      peaks[0] = jmax(peaks[0], std::abs(frame.left));
+      peaks[1] = jmax(peaks[1], std::abs(frame.right));
     }
-    buffer.clear();
+    writeIndex = write + length;
+    for (int channel = 0; channel < 2; ++channel) {
+      float previous = meters[channel].load();
+      while (previous < peaks[channel]
+          && !meters[channel].compare_exchange_weak(previous, peaks[channel])) {}
+    }
+    // The Cubase buffer passes through unchanged.
   }
   void processBlockBypassed(AudioBuffer<float>&, MidiBuffer&) override {}
-  String selection() {
-    const ScopedLock lock(mutex);
-    return selected;
-  }
-  void select(String id) {
-    const ScopedLock lock(mutex);
-    if (id != selected) {
-      selected = id;
-      ++revision;
-    }
-  }
+  std::atomic<float> meters[2]{{0.f}, {0.f}};
   void getStateInformation(MemoryBlock& data) override {
     MemoryOutputStream stream(data, false);
-    stream.writeString(selection());
+    stream.writeString(String());
     stream.writeBool(bypass->get());
     stream.writeFloat(volume->get());
   }
   void setStateInformation(const void* data, int bytes) override {
     MemoryInputStream stream(data, size_t(bytes), false);
-    select(stream.readString());
+    stream.readString(); // Skip the legacy device ID.
     *bypass = stream.readBool();
     *volume = stream.getNumBytesRemaining() >= 4 ? stream.readFloat() : 100.f;
   }
@@ -186,9 +173,8 @@ public:
 private:
   SmoothedValue<float> gain;
   AudioParameterBool* bypass;
-  CriticalSection mutex;
-  String selected;
-  std::atomic<unsigned> revision{0}, readIndex{0}, writeIndex{0};
+
+  std::atomic<unsigned> readIndex{0}, writeIndex{0};
   static constexpr unsigned capacity = 65536;
   Frame queue[capacity];
   std::atomic<bool> running{false};
@@ -198,73 +184,55 @@ private:
 class Panel final : public AudioProcessorEditor, private Timer {
 public:
   Panel(ExitProcessor& processor) : AudioProcessorEditor(processor), owner(processor) {
-    setSize(440, 196);
+    setSize(380, 132);
     addAndMakeVisible(slider);
-    slider.setBounds(90, 104, 330, 36);
+    slider.setBounds(83, 14, 283, 32);
     slider.setTextValueSuffix(" %");
+    slider.setNumDecimalPlacesToDisplay(1);
+    slider.setColour(Slider::trackColourId, Colour(0xff75bfea));
+    slider.setColour(Slider::thumbColourId, Colours::white);
+    slider.setColour(Slider::textBoxOutlineColourId, Colours::transparentBlack);
     attachment = std::make_unique<SliderParameterAttachment>(*owner.volume, slider);
-    addAndMakeVisible(menu);
-    menu.setBounds(20, 58, 400, 36);
-    menu.onChange = [this] {
-      int index = menu.getSelectedItemIndex();
-      if (index >= 0) owner.select(ids[index]);
-    };
-    timerCallback();
-    startTimer(1200);
+    startTimerHz(30);
   }
   void timerCallback() override {
-    repaint();
-    if (menu.isPopupActive()) return;
-    Apartment apartment;
-    ComPtr<IMMDeviceEnumerator> devices;
-    ComPtr<IMMDeviceCollection> list;
-    StringArray names{"Windows Default"}, keys{String()};
-    UINT count = 0;
-    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                   IID_PPV_ARGS(&devices)))
-        && SUCCEEDED(devices->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, &list)))
-      list->GetCount(&count);
-    for (UINT i = 0; i < count; ++i) {
-      ComPtr<IMMDevice> device;
-      if (FAILED(list->Item(i, &device))) continue;
-      auto info = describe(device.Get());
-      keys.add(info.id);
-      names.add(info.name);
-    }
-    auto current = owner.selection();
-    if (!keys.contains(current)) {
-      keys.add(current);
-      names.add("Device unavailable");
-    }
-    if (keys != ids || names != labels) {
-      ids = keys;
-      labels = names;
-      menu.clear(dontSendNotification);
-      menu.addItemList(labels, 1);
-    }
-    menu.setSelectedItemIndex(ids.indexOf(current), dontSendNotification);
+    for (int channel = 0; channel < 2; ++channel)
+      levels[channel] = jmax(owner.meters[channel].exchange(0.f), levels[channel] * 0.90f);
+    repaint(0, 48, getWidth(), 84);
   }
   void paint(Graphics& g) override {
-    g.fillAll(Colour(0xff14202b));
+    g.fillAll(Colour(0xff25292f));
     g.setColour(Colours::white);
-    g.setFont(22.f);
-    g.drawText("TrackExit", 20, 14, 200, 30, Justification::centredLeft);
-    g.setFont(14.f);
-    g.setColour(Colour(0xff68dfc5));
-    g.drawText("WASAPI  /  SHARED", 220, 14, 200, 30, Justification::centredRight);
-    g.drawText("Volume", 20, 104, 70, 36, Justification::centredLeft);
-    g.drawText(owner.getBypassParameter()->getValue() > 0.5f ? "Bypass  /  Cubase"
-      : owner.connected ? "Output connected" : "Waiting for output", 20, 148, 400, 30,
-      Justification::centredLeft);
+    g.setFont(15.f);
+    g.drawText("Volume", 16, 14, 67, 32, Justification::centredLeft);
+    auto position = [](float db) { return 38 + roundToInt((db + 60.f) * 5.3f); };
+    g.setFont(12.f);
+    for (int db : {-60, -48, -36, -24, -12, -6, 0}) {
+      g.setColour(Colour(0xffb6bec8));
+      g.drawText(String(db), position(float(db)) - 14, 94, 28, 22, Justification::centred);
+    }
+    for (int channel = 0; channel < 2; ++channel) {
+      int y = 56 + 20 * channel;
+      g.setColour(Colours::white);
+      g.drawText(channel ? "R" : "L", 16, y, 20, 15, Justification::centredLeft);
+      g.setColour(Colour(0xff101318));
+      g.fillRect(38, y, 318, 15);
+      float peak = Decibels::gainToDecibels(levels[channel], -60.f);
+      for (int db = -60; db < peak && db < 0; ++db) {
+        g.setColour(db >= -1 ? Colour(0xffff675c) : db >= -6 ? Colour(0xffffc660)
+                                                         : Colour(0xff52d5a6));
+        g.fillRect(position(float(db)), y, 4, 15);
+      }
+    }
   }
 private:
   ExitProcessor& owner;
+  float levels[2]{};
   Slider slider;
   std::unique_ptr<SliderParameterAttachment> attachment;
-  ComboBox menu;
-  StringArray ids, labels;
 };
 AudioProcessorEditor* ExitProcessor::createEditor() { return new Panel(*this); }
 AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new ExitProcessor(); }
+
 
 
