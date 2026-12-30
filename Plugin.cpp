@@ -42,9 +42,12 @@ public:
   ExitProcessor() : AudioProcessor(BusesProperties()
     .withInput("In", AudioChannelSet::stereo(), true)
     .withOutput("Out", AudioChannelSet::stereo(), true)) {
+    addParameter(volume = new AudioParameterFloat(ParameterID("volume", 1), "Volume",
+      NormalisableRange<float>(0.f, 100.f, 0.1f), 100.f));
     addParameter(bypass = new AudioParameterBool(ParameterID("bypass", 1), "Bypass", false));
   }
   ~ExitProcessor() override { releaseResources(); }
+  AudioParameterFloat* volume;
   AudioProcessorParameter* getBypassParameter() const override { return bypass; }
   bool isBusesLayoutSupported(const BusesLayout& layout) const override {
     auto input = layout.getMainInputChannelSet();
@@ -54,6 +57,8 @@ public:
   void prepareToPlay(double rate, int) override {
     releaseResources();
     readIndex = writeIndex = 0;
+    gain.reset(rate, 0.01);
+    gain.setCurrentAndTargetValue(volume->get() / 100.f);
     running = true;
     worker = std::thread([this, rate] {
       Apartment apartment;
@@ -133,8 +138,11 @@ public:
       auto right = buffer.getReadPointer(buffer.getNumChannels() - 1);
       unsigned write = writeIndex.load();
       unsigned length = jmin(unsigned(buffer.getNumSamples()), capacity - (write - readIndex.load()));
-      for (unsigned i = 0; i < length; ++i)
-        queue[(write + i) % capacity] = {left[i], right[i]};
+      gain.setTargetValue(volume->get() / 100.f);
+      for (unsigned i = 0; i < length; ++i) {
+        float level = gain.getNextValue();
+        queue[(write + i) % capacity] = {left[i] * level, right[i] * level};
+      }
       writeIndex = write + length;
     }
     buffer.clear();
@@ -155,11 +163,13 @@ public:
     MemoryOutputStream stream(data, false);
     stream.writeString(selection());
     stream.writeBool(bypass->get());
+    stream.writeFloat(volume->get());
   }
   void setStateInformation(const void* data, int bytes) override {
     MemoryInputStream stream(data, size_t(bytes), false);
     select(stream.readString());
     *bypass = stream.readBool();
+    *volume = stream.getNumBytesRemaining() >= 4 ? stream.readFloat() : 100.f;
   }
   bool hasEditor() const override { return true; }
   AudioProcessorEditor* createEditor() override;
@@ -174,6 +184,7 @@ public:
   void changeProgramName(int, const String&) override {}
   std::atomic<bool> connected{false};
 private:
+  SmoothedValue<float> gain;
   AudioParameterBool* bypass;
   CriticalSection mutex;
   String selected;
@@ -187,7 +198,11 @@ private:
 class Panel final : public AudioProcessorEditor, private Timer {
 public:
   Panel(ExitProcessor& processor) : AudioProcessorEditor(processor), owner(processor) {
-    setSize(440, 150);
+    setSize(440, 196);
+    addAndMakeVisible(slider);
+    slider.setBounds(90, 104, 330, 36);
+    slider.setTextValueSuffix(" %");
+    attachment = std::make_unique<SliderParameterAttachment>(*owner.volume, slider);
     addAndMakeVisible(menu);
     menu.setBounds(20, 58, 400, 36);
     menu.onChange = [this] {
@@ -237,14 +252,19 @@ public:
     g.setFont(14.f);
     g.setColour(Colour(0xff68dfc5));
     g.drawText("WASAPI  /  SHARED", 220, 14, 200, 30, Justification::centredRight);
+    g.drawText("Volume", 20, 104, 70, 36, Justification::centredLeft);
     g.drawText(owner.getBypassParameter()->getValue() > 0.5f ? "Bypass  /  Cubase"
-      : owner.connected ? "Output connected" : "Waiting for output", 20, 102, 400, 30,
+      : owner.connected ? "Output connected" : "Waiting for output", 20, 148, 400, 30,
       Justification::centredLeft);
   }
 private:
   ExitProcessor& owner;
+  Slider slider;
+  std::unique_ptr<SliderParameterAttachment> attachment;
   ComboBox menu;
   StringArray ids, labels;
 };
 AudioProcessorEditor* ExitProcessor::createEditor() { return new Panel(*this); }
 AudioProcessor* JUCE_CALLTYPE createPluginFilter() { return new ExitProcessor(); }
+
+

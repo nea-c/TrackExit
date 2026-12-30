@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(TrackExit VERSION 1.0.0 LANGUAGES C CXX)
+project(TrackExit VERSION 2.0.0 LANGUAGES C CXX)
 include(FetchContent)
 FetchContent_Declare(JUCE URL https://codeload.github.com/juce-framework/JUCE/zip/refs/tags/8.0.6)
 FetchContent_MakeAvailable(JUCE)
@@ -8,4 +8,5 @@ target_sources(TrackExit PRIVATE Plugin.cpp)
 target_compile_features(TrackExit PRIVATE cxx_std_17)
 target_compile_definitions(TrackExit PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0)
 target_link_libraries(TrackExit PRIVATE juce::juce_audio_processors juce::juce_audio_devices)
+
 
