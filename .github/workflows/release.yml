@@ -15,12 +15,12 @@ jobs:
         run: cmake --build build --config Release --target TrackExit_VST3 --parallel 3
       - name: Package
         run: |
-          $bundle = 'build/TrackExit_artefacts/Release/VST3/TrackExit.vst3'
-          if (!(Test-Path "$bundle/Contents/x86_64-win/TrackExit.vst3")) {
+          $bundle = 'build/TrackExit_artefacts/Release/VST3/VB-CABLE Bridge.vst3'
+          if (!(Test-Path "$bundle/Contents/x86_64-win/VB-CABLE Bridge.vst3")) {
             throw "Missing VST3 binary"
           }
-          Compress-Archive $bundle TrackExit-Windows-x64.zip
+          Compress-Archive $bundle VB-CABLE-Bridge-Windows-x64.zip
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$env:GITHUB_REF_NAME" TrackExit-Windows-x64.zip --verify-tag --title "$env:GITHUB_REF_NAME" --notes-file .github/release.md
+        run: gh release create "$env:GITHUB_REF_NAME" VB-CABLE-Bridge-Windows-x64.zip --verify-tag --title "$env:GITHUB_REF_NAME" --notes-file .github/release.md
